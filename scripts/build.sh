@@ -16,7 +16,7 @@ plutil -lint "$app/Info.plist"
 test "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = RiseDisplay
 test -s "$app/Assets.car"
 test -x "$app/RiseDisplay"
-xcrun lipo -verify_arch arm64 "$app/RiseDisplay"
+xcrun lipo "$app/RiseDisplay" -verify_arch arm64
 (cd "$work" && /usr/bin/zip -qr RiseDisplay.ipa Payload/RiseDisplay.app)
 unzip -tq "$work/RiseDisplay.ipa"
 mv "$work/RiseDisplay.ipa" "$out/RiseDisplay.ipa"
