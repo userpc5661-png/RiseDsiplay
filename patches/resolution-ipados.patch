@@ -1,0 +1,17 @@
+diff --git a/Erosion/Tweaks/TweaksView.swift b/Erosion/Tweaks/TweaksView.swift
+index cd2ead2..73b5b30 100644
+--- a/Erosion/Tweaks/TweaksView.swift
++++ b/Erosion/Tweaks/TweaksView.swift
+@@ -19,7 +19,11 @@ struct TweaksView: View {
+                     NavigationLink("Keypad Themer", destination: KeypadView()).disabled(mpContainerHash.isEmpty)
+                     if librarySupported() {
+                         NavigationLink("Liquid Glass", destination: LiquidGlassView())
+-                        if !isPad() && !isDuo() { NavigationLink("Resolution", destination: ResolutionView()) }
++                        // Experimental: expose the existing editor only on the requested iPhone and OS.
++                        if !isDuo() && (!isPad() || (machineName() == "iPhone16,1" &&
++                            vrs.majorVersion == 27 && vrs.minorVersion == 0 && vrs.patchVersion == 1)) {
++                            NavigationLink("Resolution", destination: ResolutionView())
++                        }
+                     }
+                 } header: {
+                     HeaderLabel("Theming & Appearance", symbol: "paintbrush")

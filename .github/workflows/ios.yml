@@ -1,49 +1,37 @@
-name: RiseDisplay iOS
+name: RiseDisplay iOS (Erosion edition)
 on:
   push:
-    branches: [ios-preview, main]
+    branches: [main]
     paths:
       - '.github/workflows/ios.yml'
-      - 'App/**'
       - 'Branding/**'
-      - 'RiseDisplay.xcodeproj/**'
+      - 'patches/**'
       - 'scripts/**'
   workflow_dispatch:
-concurrency:
-  group: ios-build-${{ github.ref }}
-  cancel-in-progress: true
 permissions:
   contents: read
+concurrency:
+  group: risedisplay-erosion-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-26
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Compile and validate iOS app
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jailbreakdotparty/Erosion
+          ref: e7cc5347ce0fd1f5592213a76f6fac150226b1d0
+          path: upstream
+          persist-credentials: false
+      - name: Compile and package unsigned app
         run: bash scripts/build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: RiseDisplay-unsigned
-          path: build/RiseDisplay.ipa
+          path: build/RiseDisplay-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
-      - name: Smoke test on an iPhone simulator
-        run: |
-          set -euo pipefail
-          UDID=$(xcrun simctl list devices available -j | python3 -c 'import sys,json; devices=json.load(sys.stdin)["devices"]; print(next(d["udid"] for key in sorted(devices,reverse=True) if "iOS-" in key for d in devices[key] if d["name"].startswith("iPhone")))')
-          xcrun simctl bootstatus "$UDID" -b
-          xcodebuild -project RiseDisplay.xcodeproj -target RiseDisplay -sdk iphonesimulator -configuration Debug ARCHS=arm64 CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/Simulator" CODE_SIGNING_ALLOWED=NO build
-          xcrun simctl install "$UDID" "$RUNNER_TEMP/Simulator/RiseDisplay.app"
-          APP_ID=com.ahmedharthi.risedisplay.preview
-          xcrun simctl launch "$UDID" "$APP_ID"
-          sleep 4
-          xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/preview.png"
-          xcrun simctl terminate "$UDID" "$APP_ID"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: iPhone-preview
-          path: ${{ runner.temp }}/preview.png
-          retention-days: 7

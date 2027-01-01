@@ -1,23 +1,24 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-out="$PWD/build"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+src="$root/upstream"
+out="$root/build"
 mkdir -p "$out"
-work="$(mktemp -d "$out/compile.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
-xcodebuild -version
-plutil -lint App/Info.plist
-xcodebuild -project RiseDisplay.xcodeproj -target RiseDisplay \
-  -sdk iphoneos -configuration Release ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+bash "$root/scripts/prepare-source.sh" "$src"
+xcodebuild -project "$src/Erosion.xcodeproj" -scheme Erosion \
+  -configuration Release -destination 'generic/platform=iOS' \
+  -derivedDataPath "$out/DerivedData" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-  CONFIGURATION_BUILD_DIR="$work/Payload" OBJROOT="$work/obj" SYMROOT="$work/products" build
-app="$work/Payload/RiseDisplay.app"
+  INFOPLIST_KEY_CFBundleDisplayName=RiseDisplay \
+  ASSETCATALOG_COMPILER_APPICON_NAME=RiseDisplay build
+app="$out/DerivedData/Build/Products/Release-iphoneos/Erosion.app"
+test -d "$app"
 plutil -lint "$app/Info.plist"
 test "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = RiseDisplay
 test -s "$app/Assets.car"
-test -x "$app/RiseDisplay"
-xcrun lipo "$app/RiseDisplay" -verify_arch arm64
-(cd "$work" && /usr/bin/zip -qr RiseDisplay.ipa Payload/RiseDisplay.app)
-unzip -tq "$work/RiseDisplay.ipa"
-mv "$work/RiseDisplay.ipa" "$out/RiseDisplay.ipa"
-shasum -a 256 "$out/RiseDisplay.ipa"
+test -x "$app/Erosion"
+xcrun lipo "$app/Erosion" -verify_arch arm64
+mkdir -p "$out/Payload"
+ditto "$app" "$out/Payload/Erosion.app"
+(cd "$out" && /usr/bin/zip -qr RiseDisplay-unsigned.ipa Payload)
+unzip -tq "$out/RiseDisplay-unsigned.ipa"

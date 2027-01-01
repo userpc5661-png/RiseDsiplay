@@ -1,5 +1,3 @@
-.DS_Store
+upstream/
 build/
-DerivedData/
-xcuserdata/
-*.ipa
+.DS_Store
