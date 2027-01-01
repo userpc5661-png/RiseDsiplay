@@ -1,3 +1,33 @@
+diff --git a/Erosion/Exploits/BlobswapSwift.swift b/Erosion/Exploits/BlobswapSwift.swift
+index 506bd21..b8dfeb8 100644
+--- a/Erosion/Exploits/BlobswapSwift.swift
++++ b/Erosion/Exploits/BlobswapSwift.swift
+@@ -27,7 +27,11 @@ class Blobswap {
+             let res1 = self.grantAccess(FSPaths.containersRoot)
+             // janky fix, someone uhh plz go fix library granting crashing the whole app if it fails
+             if !res1 {
+-                print("(bs) container grant failed, assuming that app was signed incorrectly and quitting...")
++                // RiseDisplay: the previous message blamed signing for *any* grant
++                // failure. The real cause is printed just above by bs_grant (e.g.
++                // "resolve timed out" = the VoiceShortcuts XPC primitive did not
++                // return on this OS build — not a signing problem). Do not misattribute.
++                print("(bs) container grant failed — see the reason printed above (timeout / no wrapper / rejected). This is NOT necessarily a signing issue.")
+                 return false
+             }
+             let res2 = self.grantAccess(FSPaths.library)
+diff --git a/Erosion/Exploits/blob_swap.m b/Erosion/Exploits/blob_swap.m
+index 2ccc47e..df39490 100644
+--- a/Erosion/Exploits/blob_swap.m
++++ b/Erosion/Exploits/blob_swap.m
+@@ -261,7 +261,7 @@ bool bs_grant(const char *target_cstr) {
+         dispatch_semaphore_signal(sema);
+     }];
+     
+-    if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC))) {
++    if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) {
+         printf("(bs) resolve timed out\n");
+         return false;
+     }
 diff --git a/Erosion/Handlers/Tweaks/ResHandler.swift b/Erosion/Handlers/Tweaks/ResHandler.swift
 index be946e2..0b25bc6 100644
 --- a/Erosion/Handlers/Tweaks/ResHandler.swift
