@@ -1,3 +1,375 @@
+diff --git a/Erosion/Handlers/Tweaks/ResHandler.swift b/Erosion/Handlers/Tweaks/ResHandler.swift
+index be946e2..0b25bc6 100644
+--- a/Erosion/Handlers/Tweaks/ResHandler.swift
++++ b/Erosion/Handlers/Tweaks/ResHandler.swift
+@@ -41,11 +41,66 @@ struct ResOptions {
+     ]
+ }
+ 
++// MARK: - RiseDisplay: aspect-ratio fit model
++//
++// The IOMobileGraphicsFamily canvas override sets the *system* render buffer.
++// It cannot change the aspect ratio a game chooses for its tablet layout.
++// This pure model predicts the letterbox/pillarbox that results when content
++// drawn at one aspect ratio is shown on a panel of another aspect ratio, so
++// the UI can tell the user *before* they respring what to expect, and verify
++// after. The arithmetic is validated out-of-band (see RiseDisplay report).
++
++enum RDFitMode: String { case fill, pillarbox, letterbox }
++
++struct RDFit {
++    var panelAspect: Double     // panel long/short, >= 1
++    var canvasAspect: Double    // content long/short, >= 1
++    var mode: RDFitMode
++    var usedFraction: Double    // fraction of the panel the content fills (aspect preserved)
++    var barFraction: Double     // fraction that becomes black bars
++}
++
++/// Pure, UIKit-free. Normalizes to landscape (long/short) and returns the fit.
++func rdFit(panelW: Double, panelH: Double, canvasW: Double, canvasH: Double) -> RDFit {
++    func ar(_ a: Double, _ b: Double) -> Double {
++        let lo = min(a, b), hi = max(a, b)
++        return lo > 0 ? hi / lo : 0
++    }
++    let pa = ar(panelW, panelH)
++    let ca = ar(canvasW, canvasH)
++    let eps = 0.003
++    if pa <= 0 || ca <= 0 {
++        return RDFit(panelAspect: pa, canvasAspect: ca, mode: .fill, usedFraction: 0, barFraction: 0)
++    }
++    if abs(ca - pa) <= eps {
++        return RDFit(panelAspect: pa, canvasAspect: ca, mode: .fill, usedFraction: 1, barFraction: 0)
++    } else if ca < pa {
++        let used = ca / pa
++        return RDFit(panelAspect: pa, canvasAspect: ca, mode: .pillarbox, usedFraction: used, barFraction: 1 - used)
++    } else {
++        let used = pa / ca
++        return RDFit(panelAspect: pa, canvasAspect: ca, mode: .letterbox, usedFraction: used, barFraction: 1 - used)
++    }
++}
++
++// MARK: - RiseDisplay: permission / capability diagnostics
++
++enum RDStatus { case ok, warn, fail }
++
++struct RDCheck: Identifiable {
++    let id = UUID()
++    var title: String
++    var detail: String
++    var status: RDStatus
++}
++
+ final class ResHandler: ObservableObject {
+     static let shared = ResHandler()
+-    
++
+     @Published var currentDict = [String: Any]()
+     @Published var customResSet = false
++    /// Last value the clamp rejected, so the UI can explain instead of silently snapping back.
++    @Published var lastRejected: String?
+     @Published var chosenRes = ResOptions.iphone[0] {
+         didSet {
+             height = chosenRes.height
+@@ -56,6 +111,7 @@ final class ResHandler: ObservableObject {
+     @Published var height = Int(UIScreen.main.nativeBounds.height) {
+         didSet {
+             if height > 2868 || height < 1334 {
++                lastRejected = "Height \(height) is out of the safe range (1334–2868). Kept \(oldValue)."
+                 height = oldValue
+             } else {
+                 currentDict["canvas_height"] = height
+@@ -65,15 +121,31 @@ final class ResHandler: ObservableObject {
+     @Published var width = Int(UIScreen.main.nativeBounds.width) {
+         didSet {
+             if width > 1320 || width < 750 {
++                lastRejected = "Width \(width) is out of the safe range (750–1320). Kept \(oldValue)."
+                 width = oldValue
+             } else {
+                 currentDict["canvas_width"] = width
+             }
+         }
+     }
+-    
++
+     init() {}
+-    
++
++    // MARK: device facts
++    var nativeWidth: Int { Int(UIScreen.main.nativeBounds.width) }
++    var nativeHeight: Int { Int(UIScreen.main.nativeBounds.height) }
++
++    /// Fit of the currently chosen canvas against the physical panel.
++    func fitForChosen() -> RDFit {
++        rdFit(panelW: Double(nativeWidth), panelH: Double(nativeHeight),
++              canvasW: Double(width), canvasH: Double(height))
++    }
++
++    /// Fit of a 4:3 tablet layout against this panel (what PUBG's iPad UI draws).
++    func fitForTabletFourThree() -> RDFit {
++        rdFit(panelW: Double(nativeWidth), panelH: Double(nativeHeight), canvasW: 4, canvasH: 3)
++    }
++
+     // the system doesn't add this plist by default, so it's cool if it doesn't exist yet
+     func initTweak() {
+         if let data = try? Data(contentsOf: RSURL.plist),
+@@ -96,13 +168,109 @@ final class ResHandler: ObservableObject {
+             customResSet = true
+         }
+     }
+-    
++
+     func apply() throws {
+         let data = try PropertyListSerialization.data(fromPropertyList: currentDict, format: .xml, options: 0)
+         try data.write(to: RSURL.plist)
+     }
+-    
++
++    /// Idempotent: reverting when nothing is applied is success, not an error.
+     func revert() throws {
+-        try fm.removeItem(at: RSURL.plist)
++        if fm.fileExists(atPath: RSURL.plist.path) {
++            try fm.removeItem(at: RSURL.plist)
++        }
++    }
++
++    func isApplied() -> Bool {
++        fm.fileExists(atPath: RSURL.plist.path)
++    }
++
++    // MARK: - RiseDisplay: proof the change actually landed
++    //
++    // Re-reads the plist from disk and compares against what we intended to
++    // write. This is how the UI refuses to claim success on a silent failure
++    // (e.g. NSCocoaErrorDomain 513 when elevated write access was never granted).
++    struct VerifyResult { var ok: Bool; var message: String }
++
++    func verifyApplied() -> VerifyResult {
++        guard let data = try? Data(contentsOf: RSURL.plist) else {
++            return VerifyResult(ok: false, message: "Plist is not on disk after apply — the write did not persist. The elevated-write prerequisite is not active (see Diagnostics).")
++        }
++        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
++              let dict = plist as? [String: Any] else {
++            return VerifyResult(ok: false, message: "Plist on disk is unreadable / not a dictionary.")
++        }
++        let diskW = dict["canvas_width"] as? Int
++        let diskH = dict["canvas_height"] as? Int
++        guard diskW == width, diskH == height else {
++            return VerifyResult(ok: false, message: "On-disk values (\(diskW.map { String($0) } ?? "nil")×\(diskH.map { String($0) } ?? "nil")) do not match the intended \(width)×\(height).")
++        }
++        return VerifyResult(ok: true, message: "Verified on disk: canvas \(diskW ?? 0)×\(diskH ?? 0). Respring to apply; the panel can only show this without bars if its aspect matches (see the fit row).")
+     }
++
++    /// Read-only capability probe. Explains the 513 / no-carrier / entitlement failures.
++    func diagnose() -> [RDCheck] {
++        var checks: [RDCheck] = []
++
++        // 1) Bundle identity
++        let bid = Bundle.main.bundleIdentifier ?? "(unknown)"
++        checks.append(RDCheck(
++            title: "Bundle identifier",
++            detail: bid,
++            status: bid.contains("jbdotparty.Erosion") ? .ok : .warn))
++
++        // 2) App-group container — the concrete test of whether the signing
++        //    identity actually carries Erosion's entitlements. If the bundle id
++        //    does not match the certificate/profile (bundleMatchesCertificate=false),
++        //    this container is nil and the whole elevated-access chain dies.
++        let groupID = "group.com.jbdotparty.Erosion.WQ"
++        if let url = fm.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
++            let writable = fm.isWritableFile(atPath: url.path)
++            checks.append(RDCheck(
++                title: "App-group entitlement",
++                detail: writable ? "Reachable and writable (\(groupID))" : "Reachable but NOT writable (\(groupID))",
++                status: writable ? .ok : .fail))
++        } else {
++            checks.append(RDCheck(
++                title: "App-group entitlement",
++                detail: "Container is nil — signing identity does not carry \(groupID). This is the bundleMatchesCertificate=false failure: re-sign with a profile whose bundle id matches and includes this App Group.",
++                status: .fail))
++        }
++
++        // 3) Carrier bookmark — prerequisite for blobswap elevated writes.
++        let hasBM = UserDefaults.standard.data(forKey: "carrierBM") != nil
++        checks.append(RDCheck(
++            title: "Carrier bookmark",
++            detail: hasBM ? "Present (elevated-write prerequisite set at launch)." : "Missing — \"no carrier bookmark\". Launch access was never granted, so writes to the resolution plist fail with 513.",
++            status: hasBM ? .ok : .fail))
++
++        // 4) Resolution plist path writability (read-only probe, no write attempt).
++        let dir = RSURL.plist.deletingLastPathComponent().path
++        let dirWritable = fm.isWritableFile(atPath: dir)
++        let fileWritable = fm.fileExists(atPath: RSURL.plist.path) ? fm.isWritableFile(atPath: RSURL.plist.path) : dirWritable
++        checks.append(RDCheck(
++            title: "Resolution plist path",
++            detail: fileWritable ? "Writable: \(RSURL.plist.path)" : "Not writable by this process yet: \(RSURL.plist.path). Expected if the grant chain above failed (→ 513 on Apply).",
++            status: fileWritable ? .ok : .warn))
++
++        // 5) Display fit — the black-bar prediction.
++        let native = "\(nativeWidth)×\(nativeHeight) (panel AR \(String(format: "%.3f", rdFit(panelW: Double(nativeWidth), panelH: Double(nativeHeight), canvasW: Double(nativeWidth), canvasH: Double(nativeHeight)).panelAspect)))"
++        checks.append(RDCheck(title: "Native panel", detail: native, status: .ok))
++
++        let tablet = fitForTabletFourThree()
++        checks.append(RDCheck(
++            title: "iPad 4:3 layout on this panel",
++            detail: "\(tablet.mode.rawValue): fills \(pct(tablet.usedFraction)), black bars \(pct(tablet.barFraction)). A tablet UI drawn at 4:3 cannot fill this panel without stretching or cropping.",
++            status: tablet.barFraction > 0.02 ? .warn : .ok))
++
++        let chosen = fitForChosen()
++        checks.append(RDCheck(
++            title: "Chosen canvas vs panel",
++            detail: "\(width)×\(height): \(chosen.mode.rawValue), fills \(pct(chosen.usedFraction)), bars \(pct(chosen.barFraction)).",
++            status: chosen.barFraction > 0.02 ? .warn : .ok))
++
++        return checks
++    }
++
++    private func pct(_ v: Double) -> String { String(format: "%.1f%%", v * 100) }
+ }
+diff --git a/Erosion/Tweaks/ResolutionView.swift b/Erosion/Tweaks/ResolutionView.swift
+index 9f04094..c1fdaa0 100644
+--- a/Erosion/Tweaks/ResolutionView.swift
++++ b/Erosion/Tweaks/ResolutionView.swift
+@@ -10,7 +10,7 @@ import SwiftUI
+ struct ResolutionView: View {
+     @StateObject private var rs = ResHandler.shared
+     @AppStorage("rsApplyWarnShown") var rsApplyWarnShown = false
+-    
++
+     var body: some View {
+         VStack {
+             HStack {
+@@ -60,7 +60,31 @@ struct ResolutionView: View {
+                         HeaderLabel("Presets", symbol: "iphone")
+                     }
+                 }
+-                
++
++                // RiseDisplay: live fit prediction so the user knows, before
++                // respringing, whether this canvas can fill the panel.
++                Section {
++                    let fit = rs.fitForChosen()
++                    HStack {
++                        Text("Panel")
++                        Spacer()
++                        Text("\(rs.nativeWidth)×\(rs.nativeHeight)").foregroundStyle(.secondary)
++                    }
++                    HStack {
++                        Text("Fit")
++                        Spacer()
++                        Text(fitLabel(fit)).foregroundStyle(fit.barFraction > 0.02 ? .orange : .green)
++                    }
++                    if let rejected = rs.lastRejected {
++                        Text(rejected).font(.footnote).foregroundStyle(.orange)
++                    }
++                    NavigationLink("Diagnostics", destination: RDDiagnosticsView())
++                } header: {
++                    HeaderLabel("Display fit", symbol: "aspectratio")
++                } footer: {
++                    Text("Black bars are an aspect-ratio result, not a bug. A tablet UI that draws at 4:3 cannot fill a \(String(format: "%.2f", fit0())):1 panel without stretching or cropping. Matching the panel aspect gives 0% bars only if the game will render its tablet layout at that aspect.")
++                }
++
+                 Section {
+                     Toggle("Custom Resolution", isOn: $rs.customResSet)
+                 } footer: {
+@@ -77,10 +101,15 @@ struct ResolutionView: View {
+                     Alertinator.shared.alert(title: AppMsg.confirmRevert, actionLabel: "Revert", action: {
+                         do {
+                             try rs.revert()
+-                            Alertinator.shared.alert(title: AppMsg.revertHeader, body: AppMsg.respring, actionLabel: "Respring", action: { respring() })
++                            // Proof: the file is actually gone.
++                            let gone = !rs.isApplied()
++                            Alertinator.shared.alert(
++                                title: AppMsg.revertHeader,
++                                body: gone ? "Resolution override removed (verified: plist is gone). \(AppMsg.respring)" : "Revert reported success but the plist is still present — check Diagnostics.",
++                                actionLabel: "Respring", action: { respring() })
+                         } catch {
+                             print("(gp) failed to revert tweaks: \(error)")
+-                            Alertinator.shared.alert(title: AppMsg.revertFailedHeader, body: AppMsg.applyFailed)
++                            Alertinator.shared.alert(title: AppMsg.revertFailedHeader, body: "\(AppMsg.applyFailed)\n\n\(error.localizedDescription)")
+                         }
+                     })
+                 } label: {
+@@ -99,10 +128,17 @@ struct ResolutionView: View {
+                     func doApply() {
+                         do {
+                             try rs.apply()
+-                            Alertinator.shared.alert(title: AppMsg.applyHeader, body: AppMsg.respringButMaybeReboot, actionLabel: "Respring", action: { respring() })
++                            // RiseDisplay: never claim success blindly — read it back.
++                            let v = rs.verifyApplied()
++                            if v.ok {
++                                rsApplyWarnShown = true
++                                Alertinator.shared.alert(title: AppMsg.applyHeader, body: "\(v.message)\n\n\(AppMsg.respringButMaybeReboot)", actionLabel: "Respring", action: { respring() })
++                            } else {
++                                Alertinator.shared.alert(title: "Apply not verified", body: v.message)
++                            }
+                         } catch {
+                             print("(gp) failed to apply tweaks: \(error)")
+-                            Alertinator.shared.alert(title: AppMsg.applyFailedHeader, body: AppMsg.applyFailed)
++                            Alertinator.shared.alert(title: AppMsg.applyFailedHeader, body: "\(AppMsg.applyFailed)\n\n\(error.localizedDescription)\n\nSee Diagnostics — a 513 (no-permission) error means the elevated-write prerequisite is not active.")
+                         }
+                     }
+                 }
+@@ -112,4 +148,60 @@ struct ResolutionView: View {
+             rs.initTweak()
+         }
+     }
++
++    private func fitLabel(_ fit: RDFit) -> String {
++        switch fit.mode {
++        case .fill: return "fills screen (no bars)"
++        case .pillarbox: return String(format: "side bars ~%.0f%%", fit.barFraction * 100)
++        case .letterbox: return String(format: "top/bottom bars ~%.0f%%", fit.barFraction * 100)
++        }
++    }
++
++    private func fit0() -> Double {
++        rs.fitForChosen().panelAspect
++    }
++}
++
++// MARK: - RiseDisplay diagnostics screen
++struct RDDiagnosticsView: View {
++    @StateObject private var rs = ResHandler.shared
++    @State private var checks: [RDCheck] = []
++
++    var body: some View {
++        List {
++            Section {
++                ForEach(checks) { c in
++                    VStack(alignment: .leading, spacing: 4) {
++                        HStack {
++                            Image(systemName: symbol(c.status)).foregroundStyle(color(c.status))
++                            Text(c.title).font(.headline)
++                        }
++                        Text(c.detail).font(.footnote).foregroundStyle(.secondary)
++                    }
++                    .padding(.vertical, 2)
++                }
++            } header: {
++                HeaderLabel("Permissions & limits", symbol: "stethoscope")
++            } footer: {
++                Text("Read-only checks. A failing App-group or Carrier-bookmark row is the root cause of NSCocoaErrorDomain 513 on Apply and of \"no carrier bookmark\" — fix signing, not the resolution.")
++            }
++        }
++        .navigationTitle("Diagnostics")
++        .navigationBarTitleDisplayMode(.inline)
++        .onAppear { checks = rs.diagnose() }
++        .toolbar {
++            ToolbarItem(placement: .topBarTrailing) {
++                Button { checks = rs.diagnose() } label: {
++                    Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
++                }
++            }
++        }
++    }
++
++    private func symbol(_ s: RDStatus) -> String {
++        switch s { case .ok: return "checkmark.circle.fill"; case .warn: return "exclamationmark.triangle.fill"; case .fail: return "xmark.octagon.fill" }
++    }
++    private func color(_ s: RDStatus) -> Color {
++        switch s { case .ok: return .green; case .warn: return .orange; case .fail: return .red }
++    }
+ }
 diff --git a/Erosion/Tweaks/TweaksView.swift b/Erosion/Tweaks/TweaksView.swift
 index cd2ead2..73b5b30 100644
 --- a/Erosion/Tweaks/TweaksView.swift
